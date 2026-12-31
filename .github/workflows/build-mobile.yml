@@ -1,0 +1,194 @@
+name: Build PROFLIX Mobile Apps (Android APK & iOS IPA)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag (e.g. mobile-v1.0.0)'
+        required: false
+        default: 'mobile-v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Generate ad-block lists
+        run: node scripts/build-blocklist.js
+
+      - name: Generate Capacitor Android project
+        run: |
+          rm -rf android
+          npx cap add android
+          node scripts/apply-native-config.js android
+          npx cap sync android
+
+      - name: Prepare signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/proflix-release.jks"
+          else
+            keytool -genkey -v \
+              -keystore "$RUNNER_TEMP/proflix-release.jks" \
+              -alias proflix \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass proflix123 -keypass proflix123 \
+              -dname "CN=PROFLIX, OU=Mobile, O=Proflix Ultra, L=Dhaka, S=Dhaka, C=BD"
+          fi
+
+      - name: Build signed release APK
+        working-directory: android
+        env:
+          PROFLIX_KEYSTORE_PATH: ${{ runner.temp }}/proflix-release.jks
+          PROFLIX_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'proflix123' }}
+          PROFLIX_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'proflix' }}
+          PROFLIX_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || 'proflix123' }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Stage PROFLIX.apk
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk out/PROFLIX.apk
+          ls -lh out/PROFLIX.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PROFLIX-Android-APK
+          path: out/PROFLIX.apk
+          retention-days: 30
+
+  build-ios:
+    name: Build iOS IPA (Unsigned / Sideload)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Generate ad-block lists
+        run: node scripts/build-blocklist.js
+
+      - name: Generate Capacitor iOS project
+        run: |
+          rm -rf ios
+          npx cap add ios
+          node scripts/apply-native-config.js ios
+          npx cap sync ios
+
+      - name: Build unsigned iOS app bundle
+        working-directory: ios/App
+        run: |
+          if [ -d "App.xcworkspace" ]; then
+            xcodebuild \
+              -workspace App.xcworkspace \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              build
+          else
+            xcodebuild \
+              -project App.xcodeproj \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              build
+          fi
+
+      - name: Package PROFLIX.ipa
+        run: |
+          mkdir -p out/Payload
+          cp -R ios/App/build/Build/Products/Release-iphoneos/App.app out/Payload/
+          cd out
+          zip -r -q PROFLIX.ipa Payload
+          rm -rf Payload
+          ls -lh PROFLIX.ipa
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PROFLIX-iOS-IPA
+          path: out/PROFLIX.ipa
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android, build-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: PROFLIX-Android-APK
+          path: release-assets
+
+      - name: Download iOS IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: PROFLIX-iOS-IPA
+          path: release-assets
+
+      - name: List assets
+        run: ls -lh release-assets
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || 'v1.0.0' }}
+          name: PROFLIX Mobile v1.0.0 (Android APK & iOS IPA)
+          body: |
+            PROFLIX Ultra Mobile Apps (Android & iPhone) — built automatically with Capacitor + built-in ad blocking.
+
+            **Downloads**
+            - **Android**: `PROFLIX.apk` — tap to install directly on Android phones.
+            - **iPhone (iOS)**: `PROFLIX.ipa` (unsigned) — install via AltStore, SideStore, or Sideloadly.
+
+            **Included features**
+            - Loads live https://proflixultra.vercel.app (all movies, series, anime, live sports, music, AI chat & cloud sync).
+            - Automatically skips the Entry Gateway screen inside the app.
+            - Built-in ad, tracker & popup blocker (3,500+ domains; Android WebView filter + native iOS WKContentRuleList).
+            - Fullscreen landscape video playback & dark offline fallback screen.
+          files: |
+            release-assets/PROFLIX.apk
+            release-assets/PROFLIX.ipa

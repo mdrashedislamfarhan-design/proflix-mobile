@@ -1,0 +1,29 @@
+{
+  "appId": "com.proflixultra.mobile",
+  "appName": "PROFLIX",
+  "webDir": "www",
+  "backgroundColor": "#141414",
+  "server": {
+    "url": "https://proflixultra.vercel.app",
+    "cleartext": false,
+    "allowNavigation": [
+      "proflixultra.vercel.app",
+      "proflixultra.firebaseapp.com",
+      "accounts.google.com",
+      "apis.google.com"
+    ]
+  },
+  "android": {
+    "backgroundColor": "#141414",
+    "allowMixedContent": true,
+    "captureInput": false,
+    "webContentsDebuggingEnabled": false
+  },
+  "ios": {
+    "backgroundColor": "#141414",
+    "contentInset": "automatic",
+    "allowsLinkPreview": false,
+    "scrollEnabled": true,
+    "limitsNavigationsToAppBoundDomains": false
+  }
+}

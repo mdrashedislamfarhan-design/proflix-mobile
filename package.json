@@ -1,0 +1,19 @@
+{
+  "name": "proflix-mobile",
+  "version": "1.0.0",
+  "description": "PROFLIX Mobile App (Android & iOS) — built with Capacitor wrapping https://proflixultra.vercel.app with built-in ad blocking",
+  "private": true,
+  "scripts": {
+    "build:blocklist": "node scripts/build-blocklist.js",
+    "sync:android": "npx cap sync android",
+    "sync:ios": "npx cap sync ios"
+  },
+  "dependencies": {
+    "@capacitor/core": "^7.4.0",
+    "@capacitor/android": "^7.4.0",
+    "@capacitor/ios": "^7.4.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.4.0"
+  }
+}
