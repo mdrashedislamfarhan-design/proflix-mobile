@@ -134,6 +134,23 @@ const EXTRA_AD_DOMAINS = [
   'al5sm.com',
   'voe-unblock.com',
   'aagol.com',
+  // Caught live from VidZee, VidNest, CinemaOS & AutoEmbed
+  'umommy.cyou',
+  'cupfulsrubasse.com',
+  'stonieddaroga.com',
+  'vinnyvower.cfd',
+  'afgodscarpe.com',
+  'potencetoph.cfd',
+  'ixoraarsheen.rest',
+  'nsoutnameeeler.cfd',
+  'arabeskchteau.rest',
+  'chiripaethenes.com',
+  'dtscout.com',
+  'dtscdn.com',
+  'dtsedge.com',
+  'mrktmtrcs.net',
+  'rqtrk.eu',
+  'z43w74g5e1riewlf.cfd',
 ];
 
 const LIST_URLS = [
