@@ -85,14 +85,37 @@ function applyAndroid() {
     if (!manifest.includes('android:usesCleartextTraffic')) {
       manifest = manifest.replace('<application', '<application\n        android:usesCleartextTraffic="true"');
     }
+    if (!manifest.includes('REQUEST_INSTALL_PACKAGES')) {
+      manifest = manifest.replace(
+        '</manifest>',
+        '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n</manifest>'
+      );
+    }
     fs.writeFileSync(manifestFile, manifest, 'utf8');
     console.log('Updated AndroidManifest.xml');
   }
 
-  // 6. Wire release signing in android/app/build.gradle when CI provides a keystore
+  // 5b. Sync versionName / versionCode from package.json and ensure cacheDir is exposed in file_paths.xml
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const verName = pkg.version || '1.0.0';
+  const parts = verName.split('.').map((n) => parseInt(n, 10) || 0);
+  const verCode = Math.max(1, (parts[0] || 0) * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0));
+  const filePathsXml = path.join(resDest, 'xml', 'file_paths.xml');
+  if (fs.existsSync(filePathsXml)) {
+    let fp = fs.readFileSync(filePathsXml, 'utf8');
+    if (!fp.includes('cache-path')) {
+      fp = fp.replace('</paths>', '    <cache-path name="updates" path="updates/" />\n</paths>');
+      fs.writeFileSync(filePathsXml, fp, 'utf8');
+      console.log('Added cache-path for APK auto-updater to file_paths.xml');
+    }
+  }
+
+  // 6. Sync app version & wire release signing in android/app/build.gradle when CI provides a keystore
   const gradleFile = path.join(androidDir, 'app', 'build.gradle');
   if (fs.existsSync(gradleFile)) {
     let gradle = fs.readFileSync(gradleFile, 'utf8');
+    gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${verCode}`);
+    gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${verName}"`);
     if (!gradle.includes('PROFLIX_KEYSTORE_PATH')) {
       const signingBlock = `
     signingConfigs {

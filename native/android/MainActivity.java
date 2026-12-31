@@ -1,9 +1,14 @@
 package com.proflixultra.mobile;
 
+import android.app.AlertDialog;
+import android.app.ProgressDialog;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Message;
 import android.view.View;
@@ -17,8 +22,10 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -27,20 +34,34 @@ import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class MainActivity extends BridgeActivity {
     private static final int PROFLIX_BG = Color.parseColor("#141414");
-    private static final String APP_URL = "https://proflixultra.vercel.app";
     private static final String OFFLINE_URL = "file:///android_asset/public/offline.html";
+    private static final String GITHUB_RELEASE_API =
+            "https://api.github.com/repos/mdrashedislamfarhan-design/proflix-mobile/releases/latest";
+    private static final String OTA_ADBLOCK_URL =
+            "https://raw.githubusercontent.com/mdrashedislamfarhan-design/proflix-mobile/main/www/adblock_domains.txt";
+    private static final long OTA_INTERVAL_MS = 24L * 60L * 60L * 1000L;
 
     private static final Set<String> ALLOWED_MAIN_HOSTS = new HashSet<>(Arrays.asList(
             "proflixultra.vercel.app",
@@ -69,7 +90,8 @@ public class MainActivity extends BridgeActivity {
             "media-imdb.com"
     ));
 
-    private final Set<String> blockedDomains = new HashSet<>();
+    // Thread-safe so OTA updates apply immediately while WebView intercepts requests.
+    private final Set<String> blockedDomains = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private View customVideoView;
     private WebChromeClient.CustomViewCallback customViewCallback;
     private FrameLayout fullscreenContainer;
@@ -157,7 +179,6 @@ public class MainActivity extends BridgeActivity {
         webView.setWebChromeClient(new BridgeWebChromeClient(getBridge()) {
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
-                // Deny spammy third-party ad popups cleanly.
                 return false;
             }
 
@@ -216,13 +237,23 @@ public class MainActivity extends BridgeActivity {
         });
 
         injectRuntimeFlags(webView);
+
+        // Background OTA ad-block list refresh + in-app APK update check.
+        new Thread(() -> {
+            try {
+                Thread.sleep(4000);
+            } catch (InterruptedException ignored) {}
+            refreshOtaAdBlockList();
+            checkForAppUpdate();
+        }).start();
     }
 
     private void injectRuntimeFlags(WebView webView) {
+        String ver = getInstalledVersionName();
         String js = "(function(){" +
                 "try{localStorage.setItem('proflix_entry_seen','1');}catch(e){}" +
-                "window.proflixMobile={isMobile:true,platform:'android',version:'1.0.0',adBlockEnabled:true};" +
-                "window.proflixDesktop={isDesktop:true,platform:'android',version:'1.0.0',adBlockEnabled:true};" +
+                "window.proflixMobile={isMobile:true,platform:'android',version:'" + ver + "',adBlockEnabled:true,autoUpdateEnabled:true};" +
+                "window.proflixDesktop={isDesktop:true,platform:'android',version:'" + ver + "',adBlockEnabled:true,autoUpdateEnabled:true};" +
                 "if(!window.__proflixPopupGuard){" +
                 "  window.__proflixPopupGuard=true;" +
                 "  var origOpen=window.open;" +
@@ -240,20 +271,234 @@ public class MainActivity extends BridgeActivity {
         webView.evaluateJavascript(js, null);
     }
 
-    private void loadAdBlockDomains() {
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(getAssets().open("public/adblock_domains.txt"), StandardCharsets.UTF_8)
-        )) {
+    private String getInstalledVersionName() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return info.versionName != null ? info.versionName : "1.0.0";
+        } catch (Exception e) {
+            return "1.0.0";
+        }
+    }
+
+    private void loadAdBlockDomainsFromStream(InputStream is) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 String d = line.trim().toLowerCase(Locale.ROOT);
-                if (!d.isEmpty() && !d.startsWith("#")) {
+                if (!d.isEmpty() && !d.startsWith("#") && !isAllowlisted(d)) {
                     blockedDomains.add(d);
                 }
             }
-        } catch (Exception ignored) {
-            // If blocklist asset is missing, continue normally without crashing.
+        } catch (Exception ignored) {}
+    }
+
+    private void loadAdBlockDomains() {
+        try {
+            loadAdBlockDomainsFromStream(getAssets().open("public/adblock_domains.txt"));
+        } catch (Exception ignored) {}
+
+        File cached = new File(getFilesDir(), "ota_adblock_domains.txt");
+        if (cached.exists()) {
+            try (FileInputStream fis = new FileInputStream(cached)) {
+                loadAdBlockDomainsFromStream(fis);
+            } catch (Exception ignored) {}
         }
+    }
+
+    private void refreshOtaAdBlockList() {
+        try {
+            File cached = new File(getFilesDir(), "ota_adblock_domains.txt");
+            File stamp = new File(getFilesDir(), "ota_adblock_stamp.txt");
+            if (stamp.exists() && cached.exists()) {
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(stamp), StandardCharsets.UTF_8))) {
+                    long last = Long.parseLong(r.readLine().trim());
+                    if (System.currentTimeMillis() - last < OTA_INTERVAL_MS) return;
+                } catch (Exception ignored) {}
+            }
+
+            String text = httpGetString(OTA_ADBLOCK_URL);
+            if (text == null || text.length() < 1000) return;
+
+            int count = 0;
+            StringBuilder cleanOut = new StringBuilder();
+            for (String raw : text.split("\\r?\\n")) {
+                String d = raw.trim().toLowerCase(Locale.ROOT);
+                if (!d.isEmpty() && !d.startsWith("#") && d.contains(".") && !isAllowlisted(d)) {
+                    blockedDomains.add(d);
+                    cleanOut.append(d).append('\n');
+                    count++;
+                }
+            }
+
+            if (count > 100) {
+                try (FileOutputStream fos = new FileOutputStream(cached)) {
+                    fos.write(cleanOut.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                try (FileOutputStream fos = new FileOutputStream(stamp)) {
+                    fos.write(String.valueOf(System.currentTimeMillis()).getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void checkForAppUpdate() {
+        try {
+            String raw = httpGetString(GITHUB_RELEASE_API);
+            if (raw == null || raw.isEmpty()) return;
+
+            JSONObject json = new JSONObject(raw);
+            String latestTag = json.optString("tag_name", "").trim();
+            String currentVer = getInstalledVersionName();
+            if (latestTag.isEmpty() || compareSemver(latestTag, currentVer) <= 0) return;
+
+            JSONArray assets = json.optJSONArray("assets");
+            if (assets == null) return;
+            String apkUrl = null;
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject a = assets.getJSONObject(i);
+                String name = a.optString("name", "").toLowerCase(Locale.ROOT);
+                if (name.endsWith(".apk")) {
+                    apkUrl = a.optString("browser_download_url", "");
+                    break;
+                }
+            }
+            if (apkUrl == null || apkUrl.isEmpty()) return;
+
+            final String finalApkUrl = apkUrl;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("PROFLIX আপডেট পাওয়া গেছে")
+                        .setMessage("নতুন ভার্সন (" + latestTag + ") পাওয়া গেছে!\nবর্তমান ভার্সন: v" + currentVer + "\nএখনই আপডেট করতে চান?")
+                        .setPositiveButton("আপডেট করুন", (d, w) -> downloadAndInstallApk(finalApkUrl, latestTag))
+                        .setNegativeButton("পরে", null)
+                        .show();
+            });
+        } catch (Exception ignored) {}
+    }
+
+    @SuppressWarnings("deprecation")
+    private void downloadAndInstallApk(String apkUrl, String tag) {
+        final ProgressDialog progress = new ProgressDialog(MainActivity.this);
+        progress.setTitle("PROFLIX " + tag);
+        progress.setMessage("আপডেট ডাউনলোড হচ্ছে...");
+        progress.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        progress.setMax(100);
+        progress.setCancelable(false);
+        progress.show();
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                File dir = new File(getCacheDir(), "updates");
+                if (!dir.exists()) dir.mkdirs();
+                File apkFile = new File(dir, "PROFLIX-" + tag.replaceAll("[^a-zA-Z0-9._-]", "") + ".apk");
+
+                conn = openFollowingRedirects(apkUrl, 5);
+                int total = conn.getContentLength();
+                int downloaded = 0;
+
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(apkFile)) {
+                    byte[] buf = new byte[16384];
+                    int read;
+                    while ((read = in.read(buf)) != -1) {
+                        out.write(buf, 0, read);
+                        downloaded += read;
+                        if (total > 0) {
+                            int pct = (int) ((downloaded * 100L) / total);
+                            runOnUiThread(() -> progress.setProgress(pct));
+                        }
+                    }
+                }
+
+                runOnUiThread(() -> {
+                    progress.dismiss();
+                    installApkFile(apkFile);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    progress.dismiss();
+                    Toast.makeText(MainActivity.this, "আপডেট ডাউনলোড ব্যর্থ হয়েছে। পরে চেষ্টা করুন।", Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
+
+    private void installApkFile(File apkFile) {
+        try {
+            Uri uri = FileProvider.getUriForFile(
+                    MainActivity.this,
+                    getPackageName() + ".fileprovider",
+                    apkFile
+            );
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(MainActivity.this, "ইনস্টলার খুলতে সমস্যা হয়েছে।", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private HttpURLConnection openFollowingRedirects(String urlStr, int maxRedirects) throws Exception {
+        String current = urlStr;
+        for (int i = 0; i <= maxRedirects; i++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(30000);
+            conn.setRequestProperty("User-Agent", "PROFLIX-Android/" + getInstalledVersionName());
+            int code = conn.getResponseCode();
+            if (code >= 300 && code < 400) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) throw new Exception("Empty redirect");
+                current = new URL(new URL(current), loc).toString();
+                continue;
+            }
+            if (code != 200) {
+                conn.disconnect();
+                throw new Exception("HTTP " + code);
+            }
+            return conn;
+        }
+        throw new Exception("Too many redirects");
+    }
+
+    private String httpGetString(String urlStr) {
+        HttpURLConnection conn = null;
+        try {
+            conn = openFollowingRedirects(urlStr, 5);
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    sb.append(line).append('\n');
+                }
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private int compareSemver(String remoteTag, String localVer) {
+        String[] r = remoteTag.replaceFirst("^[vV]", "").split("\\.");
+        String[] l = localVer.replaceFirst("^[vV]", "").split("\\.");
+        int len = Math.max(Math.max(r.length, l.length), 3);
+        for (int i = 0; i < len; i++) {
+            int rv = 0, lv = 0;
+            try { if (i < r.length) rv = Integer.parseInt(r[i].replaceAll("[^0-9]", "")); } catch (Exception ignored) {}
+            try { if (i < l.length) lv = Integer.parseInt(l[i].replaceAll("[^0-9]", "")); } catch (Exception ignored) {}
+            if (rv > lv) return 1;
+            if (rv < lv) return -1;
+        }
+        return 0;
     }
 
     private boolean isAllowlisted(String host) {

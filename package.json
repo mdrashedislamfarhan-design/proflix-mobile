@@ -1,6 +1,6 @@
 {
   "name": "proflix-mobile",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "PROFLIX Mobile App (Android & iOS) — built with Capacitor wrapping https://proflixultra.vercel.app with built-in ad blocking",
   "private": true,
   "scripts": {
