@@ -157,6 +157,9 @@ jobs:
     needs: [build-android, build-ios]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Read app version
         id: ver
         uses: actions/github-script@v7
